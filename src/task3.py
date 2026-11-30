@@ -1,4 +1,4 @@
-"""Predict first-screen performance from earlier scores and exploration pupil size."""
+"""Predict first-screen performance from earlier scores, exploration pupil size and risk."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+from scipy import stats
 from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.model_selection import GridSearchCV, GroupKFold
@@ -38,7 +39,17 @@ SPLITS = {
 }
 ALIGNMENT = ["trueID", "cycle", "half", "risk", "change", "novelty"]
 HISTORY = ["previous_performance", "history_mean"]
-FEATURES = {"history_only": HISTORY, "task3": [*HISTORY, "pupil_explore"]}
+FEATURES = {
+	"history_only": HISTORY,
+	"task3": [*HISTORY, "pupil_explore"],
+	"history_risk": [*HISTORY, "risk"],
+	"task3_risk": [*HISTORY, "pupil_explore", "risk"],
+}
+COMPARISONS = [
+	("pupil_without_risk", "history_only", "task3"),
+	("risk_given_pupil", "task3", "task3_risk"),
+	("pupil_given_risk", "history_risk", "task3_risk"),
+]
 BASELINE = "previous_cycle"
 FOLDS = 5
 
@@ -59,10 +70,11 @@ def behavior(task, assignment):
 		first.select("trueID", "cycle").is_duplicated().any()
 		or first.filter(
 			~pl.col("half").is_in([1, 2]).fill_null(False)
+			| ~pl.col("risk").is_in([0, 1]).fill_null(False)
 			| ~pl.col("actual").is_finite().fill_null(False)
 		).height
 	):
-		raise ValueError(f"Invalid first-screen scores in {task}")
+		raise ValueError(f"Invalid first-screen records in {task}")
 	actual = pl.col("actual")
 	segment = ["trueID", "half"]
 	return first.with_columns(
@@ -218,7 +230,7 @@ def fitted_parameters(pipeline, features, selected):
 	}
 
 
-def paired_rmse_gain(predictions):
+def paired_rmse_gain(predictions, baseline, augmented):
 	"""Resample people within each task, retaining all cycles of each draw."""
 	draws = 10_000
 	rng = np.random.default_rng(9327)
@@ -228,12 +240,12 @@ def paired_rmse_gain(predictions):
 			task_rows.group_by("trueID")
 			.agg(
 				pl.len().alias("records"),
-				((pl.col("actual") - pl.col("predicted_history_only")) ** 2)
+				((pl.col("actual") - pl.col(f"predicted_{baseline}")) ** 2)
 				.sum()
-				.alias("history_sse"),
-				((pl.col("actual") - pl.col("predicted_task3")) ** 2)
+				.alias("baseline_sse"),
+				((pl.col("actual") - pl.col(f"predicted_{augmented}")) ** 2)
 				.sum()
-				.alias("task3_sse"),
+				.alias("augmented_sse"),
 			)
 			.sort("trueID")
 			.drop("trueID")
@@ -241,10 +253,55 @@ def paired_rmse_gain(predictions):
 		)
 		indices = rng.integers(people.shape[0], size=(draws, people.shape[0]))
 		resampled += people[indices].sum(axis=1)
-	records, history_sse, task3_sse = resampled.T
-	gain = np.sqrt(history_sse / records) - np.sqrt(task3_sse / records)
+	records, baseline_sse, augmented_sse = resampled.T
+	gain = np.sqrt(baseline_sse / records) - np.sqrt(augmented_sse / records)
 	lower, upper = np.quantile(gain, [0.025, 0.975])
 	return float(lower), float(upper)
+
+
+def coefficient_tests(train):
+	"""Fit an unpenalized model with CR1 standard errors clustered by participant."""
+	features = FEATURES["task3_risk"]
+	x = np.column_stack([np.ones(train.height), train.select(features).to_numpy()])
+	y = train["actual"].to_numpy()
+	beta, _, rank, _ = np.linalg.lstsq(x, y, rcond=None)
+	people, cluster = np.unique(train["trueID"].to_numpy(), return_inverse=True)
+	n, k = x.shape
+	g = people.size
+	if rank != k or n <= k or g < 2:
+		raise ValueError("The cluster-robust OLS model is not identifiable")
+	residuals = y - x @ beta
+	scores = np.zeros((g, k))
+	np.add.at(scores, cluster, x * residuals[:, None])
+	influence = np.linalg.solve(x.T @ x, scores.T)
+	correction = (g / (g - 1)) * ((n - 1) / (n - k))
+	se = np.sqrt(correction * np.sum(influence**2, axis=1))
+	df = g - 1
+	critical = stats.t.ppf(0.975, df)
+	tested = ["risk", "pupil_explore"]
+	indices = [1 + features.index(feature) for feature in tested]
+	estimates = beta[indices]
+	errors = se[indices]
+	p_values = 2 * stats.t.sf(np.abs(estimates / errors), df)
+	order = np.argsort(p_values)
+	p_holm = np.empty_like(p_values)
+	p_holm[order] = np.minimum(
+		1.0, np.maximum.accumulate(p_values[order] * np.arange(len(tested), 0, -1))
+	)
+	return pl.DataFrame(
+		{
+			"feature": tested,
+			"coefficient": estimates,
+			"cluster_se": errors,
+			"ci_95_lower": estimates - critical * errors,
+			"ci_95_upper": estimates + critical * errors,
+			"p_value": p_values,
+			"p_holm": p_holm,
+			"records": n,
+			"participants": g,
+			"df": df,
+		}
+	)
 
 
 def run(output):
@@ -279,7 +336,7 @@ def run(output):
 	parameters = {}
 	fitted_models = {}
 	predictions = validation.select(
-		"task", "trueID", "half", "cycle", "screen", "actual"
+		"task", "trueID", "half", "cycle", "screen", "risk", "actual"
 	)
 	predictions = predictions.with_columns(
 		validation["previous_performance"].alias("predicted_previous_cycle")
@@ -310,13 +367,21 @@ def run(output):
 			"mae": mean_absolute_error(actual, predicted),
 			"r2": r2_score(actual, predicted),
 		}
-	lower, upper = paired_rmse_gain(predictions)
-	comparison = {
-		"rmse_gain": float(metrics["history_only"]["rmse"])
-		- float(metrics["task3"]["rmse"]),
-		"ci_95_lower": lower,
-		"ci_95_upper": upper,
-	}
+	comparisons = []
+	for name, baseline, augmented in COMPARISONS:
+		lower, upper = paired_rmse_gain(predictions, baseline, augmented)
+		comparisons.append(
+			{
+				"comparison": name,
+				"baseline": baseline,
+				"augmented": augmented,
+				"rmse_gain": float(metrics[baseline]["rmse"])
+				- float(metrics[augmented]["rmse"]),
+				"ci_95_lower": lower,
+				"ci_95_upper": upper,
+			}
+		)
+	tests = coefficient_tests(train)
 
 	output.mkdir(parents=True, exist_ok=True)
 	counts.write_csv(output / "sample_counts.csv")
@@ -324,20 +389,21 @@ def run(output):
 	pl.DataFrame(summary).write_csv(output / "cv_summary.csv")
 	pl.DataFrame(grid).write_csv(output / "cv_grid.csv")
 	pl.DataFrame(list(metrics.values())).write_csv(output / "validation_metrics.csv")
-	pl.DataFrame([comparison]).write_csv(output / "validation_comparison.csv")
+	pl.DataFrame(comparisons).write_csv(output / "validation_comparison.csv")
+	tests.write_csv(output / "coefficient_tests.csv")
 	predictions.write_csv(output / "validation_predictions.csv")
 	(output / "model_parameters.json").write_text(
 		json.dumps(parameters, indent=2) + "\n", encoding="utf-8"
 	)
-	with (output / "task3_model.pkl").open("wb") as model_file:
-		pickle.dump(
-			fitted_models["task3"], model_file, protocol=pickle.HIGHEST_PROTOCOL
-		)
+	for feature_set in ("task3", "task3_risk"):
+		with (output / f"{feature_set}_model.pkl").open("wb") as model_file:
+			pickle.dump(
+				fitted_models[feature_set], model_file, protocol=pickle.HIGHEST_PROTOCOL
+			)
 	print(f"{train.height} training records, {validation.height} validation records")
 	print(pl.DataFrame(list(metrics.values())))
-	print(
-		f"Validation RMSE gain from pupil size: {comparison['rmse_gain']:.3f} [{lower:.3f}, {upper:.3f}]"
-	)
+	print(pl.DataFrame(comparisons).select(pl.exclude("baseline", "augmented")))
+	print(tests.select("feature", "coefficient", "p_value", "p_holm"))
 
 
 if __name__ == "__main__":

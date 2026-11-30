@@ -1,6 +1,6 @@
-# Task 3 此前表现与当前探索阶段瞳孔预测表现
+# Task 3 用历史表现、瞳孔和风险条件预测首屏表现
 
-Paintings和Quotes联合建模。按训练集分组交叉验证选出的Lasso在固定验证集上的RMSE为17.223、MAE为14.292、R²为0.165。瞳孔系数被收缩为0，182条验证预测均与同样本的纯历史模型相同。这组数据和建模方案下，加入瞳孔没有降低预测误差
+Paintings和Quotes联合建模。加入当轮风险条件后，Lasso对固定验证集的182条预测与原Task 3逐条相同，RMSE为17.223。训练集的参与者聚类OLS检验中，Risk与瞳孔的系数均未达到5%显著性水平
 
 ## 复现
 
@@ -24,8 +24,9 @@ uv run --locked ty check src/task3.py
 | `previous_performance` | 同一休息分段内，上一周期第一屏的`performance` |
 | `history_mean` | 同一休息分段内，此前所有周期第一屏的`performance`均值 |
 | `pupil_explore` | 当前探索阶段的瞳孔中位值，源表已减去该参与者最初10分钟的平均值 |
+| `risk` | 行为表记录的当轮风险条件，低风险为0，高风险为1。HL和LH组按休息后的实际条件更新。[Workshop 4.2](../experiment/BCAI4%20Workshop%204.2%20中文.md) |
 
-历史从行为表先计算，再做生理数据筛选，所以此前任何有行为得分的周期都能提供历史，包括各段首轮和缺少生理读数的轮次。两段各自从第2轮产生样本。心率仅用于确定四项任务的共有样本。沿用任务分工中的固定`trueID`名单，全部88人均有入模记录
+历史从行为表先计算，再做生理数据筛选，所以此前任何有行为得分的周期都能提供历史，包括各段首轮和缺少生理读数的轮次。两段各自从第2轮产生样本。心率仅用于确定四项任务的共有样本。沿用任务分工中的固定`trueID`名单，全部88人均有入模记录。训练集含303条低风险与354条高风险记录，验证集含107条低风险与75条高风险记录
 
 | 实验 | 数据集 | 人数 | 候选周期 | 缺瞳孔 | 缺心率 | 入模记录 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -38,41 +39,54 @@ uv run --locked ty check src/task3.py
 
 ## 训练集交叉验证
 
-按`trueID`做5折`GroupKFold`。所有模型用相同的折，`StandardScaler`只用各折训练部分拟合。Lasso、Ridge和Elastic Net的`alpha`取从10⁻⁴到10⁴的17个等对数间隔值。Elastic Net的`l1_ratio`取0.1、0.5、0.9。按5折RMSE的算术平均值选超参数和模型，随后在全部训练样本上重新拟合。纯历史对照沿用同一批样本、折与历史特征，可在小组完成Task 1后核对口径
+按`trueID`做5折`GroupKFold`。所有模型用相同的折，`StandardScaler`只用各折训练部分拟合。Lasso、Ridge和Elastic Net的`alpha`取从10⁻⁴到10⁴的17个等对数间隔值。Elastic Net的`l1_ratio`取0.1、0.5、0.9。对每组特征，按5折RMSE的算术平均值选超参数和模型，随后在全部训练样本上重新拟合
 
-| 模型 | Task 3最优参数 | Task 3 CV RMSE | 纯历史最优参数 | 纯历史 CV RMSE |
-| --- | --- | ---: | --- | ---: |
-| OLS | 默认 | 16.7333 | 默认 | 16.7191 |
-| Lasso | α=0.316228 | **16.6723** | α=0.316228 | **16.6703** |
-| Ridge | α=31.622777 | 16.7206 | α=31.622777 | 16.7057 |
-| Elastic Net | α=0.316228，`l1_ratio=0.9` | 16.6895 | α=0.316228，`l1_ratio=0.9` | 16.6863 |
+| 模型 | 纯历史 | 历史＋瞳孔 | 历史＋Risk | 历史＋瞳孔＋Risk |
+| --- | ---: | ---: | ---: | ---: |
+| OLS | 16.7191 | 16.7333 | 16.7437 | 16.7603 |
+| Lasso | **16.6703** | **16.6723** | **16.6748** | **16.6768** |
+| Ridge | 16.7057 | 16.7206 | 16.7287 | 16.7455 |
+| Elastic Net | 16.6863 | 16.6895 | 16.6924 | 16.6956 |
 
-直接使用上一周期第一屏表现的基准，其5折平均RMSE为20.4539
+四组特征选出的Lasso均为`alpha=0.316227766`。直接使用上一周期第一屏表现的基准，其5折平均RMSE为20.4539。各模型最优参数与逐折RMSE见`cv_summary.csv`
 
-## 固定验证集
+## 验证集预测增量
 
 | 模型 | RMSE | MAE | R² |
 | --- | ---: | ---: | ---: |
 | 直接使用上一周期表现 | 20.330 | 15.187 | −0.163 |
 | 纯历史Lasso | 17.223 | 14.292 | 0.165 |
-| Task 3 Lasso | 17.223 | 14.292 | 0.165 |
+| 历史＋瞳孔Lasso | 17.223 | 14.292 | 0.165 |
+| 历史＋Risk Lasso | 17.223 | 14.292 | 0.165 |
+| 历史＋瞳孔＋Risk Lasso | 17.223 | 14.292 | 0.165 |
 
-Task 3最终Lasso的`alpha=0.316227766`。换回原始特征尺度后，截距为16.897015，`previous_performance`系数为0.034579，`history_mean`系数为0.556789，`pupil_explore`系数为0
+含Risk的Task 3 Lasso换回原始特征尺度后，截距为16.897015，`previous_performance`系数为0.034579，`history_mean`系数为0.556789。`risk`和`pupil_explore`系数均被收缩为0
 
-纯历史RMSE减去Task 3 RMSE得到改善量0.000。按实验分层，以参与者为单位配对重采样10,000次，RMSE改善量的95%百分位区间为[0.000, 0.000]。区间退化对应两套已拟合模型在验证记录上的逐条预测一致，结果适用于本次特征和模型
+在已有历史和瞳孔的模型上加入Risk，RMSE改善量为0.000。在已有历史和Risk的模型上加入瞳孔，RMSE改善量也为0.000。两项改善的95%百分位区间均为[0.000, 0.000]。区间用按实验分层、以参与者为单位的10,000次配对重采样计算，衡量已拟合模型在验证集上的误差差值。由于逐条预测相同，每次重采样的差值均为0
+
+## Risk与瞳孔的系数显著性
+
+在训练集的657条记录、69名参与者上，单独拟合包含两项历史表现、瞳孔及Risk主效应的OLS。以`trueID`聚类计算CR1稳健标准误，使用自由度68的双侧t检验。95%置信区间为单项区间，两项p值一并做Holm校正
+
+| 因子 | OLS系数 | 95%置信区间 | p值 | Holm校正p值 |
+| --- | ---: | ---: | ---: | ---: |
+| Risk（高风险相对低风险） | −0.264 | [−3.198, 2.669] | 0.858 | 1.000 |
+| 瞳孔（每增加一个源表单位） | 0.007 | [−0.408, 0.422] | 0.973 | 1.000 |
+
+在历史表现和瞳孔相同的条件下，高风险组的首屏表现估计比低风险组低0.264便士，区间同时涵盖得分下降和上升。系数描述的是合并两项实验后的条件关联
 
 ## 加载已拟合模型
 
-`task3_model.pkl`包含训练集上拟合的`StandardScaler`和Lasso。输入原始尺度的数据，列顺序为`previous_performance`、`history_mean`、`pupil_explore`。在仓库根目录运行以下示例
+`task3_risk_model.pkl`包含训练集上拟合的`StandardScaler`和Lasso。输入原始尺度的数据，列顺序为`previous_performance`、`history_mean`、`pupil_explore`、`risk`。在仓库根目录运行以下示例
 
 ```sh
 uv run --locked python - <<'PY'
 import pickle
 
-with open("output/task3/task3_model.pkl", "rb") as model_file:
+with open("output/task3/task3_risk_model.pkl", "rb") as model_file:
     model = pickle.load(model_file)
 
-print(model.predict([[40.0, 36.5, 0.8]])[0])
+print(model.predict([[40.0, 36.5, 0.8, 1]])[0])
 PY
 ```
 
@@ -84,8 +98,10 @@ PY
 | `sample_counts.csv` | 实际人数、候选周期、缺失数与入模记录数 |
 | `cv_summary.csv` | 各模型最佳参数、每折RMSE、平均值及标准差 |
 | `cv_grid.csv` | 所有候选参数及交叉验证结果 |
-| `task3_model.pkl` | 可直接调用`predict`的Task 3模型，包含特征标准化 |
-| `model_parameters.json` | 两个最终模型的超参数、原尺度截距与系数 |
+| `task3_risk_model.pkl` | 可直接调用`predict`的含Risk模型，包含特征标准化 |
+| `task3_model.pkl` | 原三列输入的历史＋瞳孔对照模型 |
+| `model_parameters.json` | 四组特征对应模型的超参数、原尺度截距与系数 |
 | `validation_metrics.csv` | 固定验证集RMSE、MAE与R² |
-| `validation_comparison.csv` | 同样本瞳孔增量及配对区间 |
-| `validation_predictions.csv` | 每条验证记录的`trueID`、周期、屏幕、实际值和三组预测值 |
+| `validation_comparison.csv` | 同样本Risk及瞳孔的RMSE增量与配对区间 |
+| `validation_predictions.csv` | 每条验证记录的`trueID`、周期、屏幕、Risk、实际值和五组预测值 |
+| `coefficient_tests.csv` | Risk和瞳孔的OLS系数、聚类标准误、置信区间与p值 |

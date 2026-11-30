@@ -1,5 +1,7 @@
 # Task 3 模型方法与训练全流程拆解（大白话版）
 
+本文讲解原三特征模型。含Risk的重跑结果、系数检验和模型用法见[Task 3报告](task3.md)
+
 这篇文档专门拆解 [src/task3.py](../src/task3.py) 和 [task3.md](task3.md) 到底**用了什么统计/机器学习方法**，以及**模型是怎么一步步训练出来的**。
 
 > **核心一句话：**
@@ -27,7 +29,7 @@
 
 ## 二、用了什么模型方法？
 
-代码在 [`search_models`](../src/task3.py#L167-L206) 里一共对比了 **4 种线性回归模型**（外加 1 个不用训练的偷懒基准）。
+代码在 [`search_models`](../src/task3.py#L179) 里一共对比了 **4 种线性回归模型**（外加 1 个不用训练的偷懒基准）。
 
 ### 0. 偷懒基准（`previous_cycle`）
 连公式都不学，直接硬猜：**「这一轮分数 = 上一轮分数」**。用来当垫底参照物，证明正经训练的模型至少要比无脑复读上一轮强。
@@ -59,7 +61,7 @@ $$\text{总损失} = \text{预测误差} + \alpha \times \text{对权重大小�
 
 ## 三、模型到底是怎么一步步训练出来的？
 
-整个训练流程在 [`run`](../src/task3.py#L250-L340) 和 [`search_models`](../src/task3.py#L167-L206) 里实现，可以拆成 **5 个标准步骤**：
+整个训练流程在 [`run`](../src/task3.py#L307) 和 [`search_models`](../src/task3.py#L179) 里实现，可以拆成 **5 个标准步骤**：
 
 ```mermaid
 flowchart TD
@@ -101,7 +103,7 @@ flowchart TD
 - 选定配方后，代码用 **全部 657 条训练数据** 重新跑一遍 `StandardScaler` + `Lasso` 的拟合，得到最终的模型文件 `output/task3/task3_model.pkl`。
 - 因为 `StandardScaler` 已经打包在 `.pkl` 里了，以后你直接喂原始数字 `[40.0, 36.5, 0.8]` 给 `model.predict()`，它会自动先按训练集的均值/标准差做缩放，再吐出预测得分，不用你自己手动预处理。
 
-同时，[`fitted_parameters`](../src/task3.py#L209-L218) 用代数把标准化还原回了原始尺度，写进了 [model_parameters.json](../output/task3/model_parameters.json)，最终公式长这样：
+同时，[`fitted_parameters`](../src/task3.py#L221) 用代数把标准化还原回了原始尺度，写进了 [model_parameters.json](../output/task3/model_parameters.json)，最终公式长这样：
 
 $$\text{预测分数} = 16.897015 + 0.034579 \times \text{previous\_performance} + 0.556789 \times \text{history\_mean} + \mathbf{0} \times \text{pupil\_explore}$$
 
@@ -113,7 +115,7 @@ $$\text{预测分数} = 16.897015 + 0.034579 \times \text{previous\_performance}
    - **偷懒基准（`previous_cycle`）**：RMSE = `20.330`、MAE = `15.187`、$R^2 = -0.163$（负数说明还不如直接猜所有人的平均分）。
    - **纯历史 Lasso**：RMSE = `17.223`、MAE = `14.292`、$R^2 = 0.165$。
    - **Task 3 Lasso**：RMSE = `17.223`、MAE = `14.292`、$R^2 = 0.165$。
-2. **分层配对 Bootstrap（[`paired_rmse_gain`](../src/task3.py#L221-L247)）**：
+2. **分层配对 Bootstrap（[`paired_rmse_gain`](../src/task3.py#L233)）**：
    - 原本目的是：在验证集里按实验（Paintings 和 Quotes）各自有放回地随机抽人（每次抽满同等人数，保留该人的全部轮次），重复 **10,000 次**，算出「纯历史 RMSE − Task 3 RMSE」的 95% 置信区间，看加入瞳孔到底有没有带来统计上稳定的误差下降。
    - 但因为 `task3` 模型把瞳孔系数设成了 0，它和 `history_only` 在这 182 条验证记录上的**逐条预测值完全一模一样**。所以不管怎么重采样，差值永远是 `0.000`，95% 置信区间就退化成了一个点 `[0.000, 0.000]`。
 
